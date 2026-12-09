@@ -766,6 +766,14 @@ def main() -> int:
         )
         result = args.handler(args)
         return result if isinstance(result, int) else 0
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        return 141
     except (
         ConfigError,
         OSError,
@@ -774,6 +782,11 @@ def main() -> int:
     ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except Exception as error:
+        if os.environ.get("NIXLOOM_DEBUG"):
+            raise
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

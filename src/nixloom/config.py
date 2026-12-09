@@ -76,6 +76,23 @@ class RuntimePaths:
         )
 
 
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _default_template_path(paths: RuntimePaths) -> Path | None:
+    if paths.share and (paths.share / "config.yaml").is_file():
+        return (paths.share / "config.yaml").resolve()
+    source_template = (Path(__file__).resolve().parents[2] / "config.yaml").resolve()
+    return source_template if source_template.is_file() else None
+
+
 class Config:
     """Validated YAML configuration with typed dotted-key access."""
 
@@ -93,6 +110,14 @@ class Config:
             raise ConfigError(f"cannot read {paths.config_file}: {error}") from error
         if not isinstance(raw, dict):
             raise ConfigError(f"{paths.config_file} must contain a YAML mapping")
+        template = _default_template_path(paths)
+        if template is not None and template != paths.config_file.resolve():
+            try:
+                base = yaml.safe_load(template.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as error:
+                raise ConfigError(f"cannot read {template}: {error}") from error
+            if isinstance(base, dict):
+                raw = _deep_merge(base, raw)
         config = cls(raw, paths.config_file)
         config.validate()
         return config

@@ -194,11 +194,10 @@ def download_models(
     config: Config, paths: RuntimePaths, requested: Iterable[str]
 ) -> bool:
     passed = True
+    downloaded = 0
     for name, asset in selected_assets(config, requested):
         target = paths.data / asset["path"]
-        print(f"checking {name:<20} {asset['path']}", flush=True)
-        if verify_asset(target, asset["size"], asset["sha256"]):
-            print(f"verified {name:<20} {asset['path']}")
+        if target.is_file() and target.stat().st_size == asset["size"]:
             continue
         token = _token_for(config, asset["url"])
         if asset.get("gated") and not token:
@@ -237,10 +236,13 @@ def download_models(
                 partial.unlink(missing_ok=True)
                 raise ConfigError(f"asset failed size/SHA-256 verification: {name}")
             os.replace(partial, target)
+            downloaded += 1
             print(f"verified {name:<20} {asset['path']}")
         except (OSError, urllib.error.URLError, ConfigError) as error:
             print(f"download failed for {name}: {error}", file=os.sys.stderr)
             passed = False
+    if passed and downloaded == 0:
+        print("All requested models are already present.")
     return passed
 
 
