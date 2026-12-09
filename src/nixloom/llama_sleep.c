@@ -14,11 +14,11 @@
  * Zero-offset LD_PRELOAD hook for llama-server native sleep + KV/recurrent cache reuse.
  *
  * Instead of relying on private struct offsets inside server_context_impl or server_slot,
- * this library hooks exported C++ symbols:
+ * this library hooks exported C++ symbols (llama.cpp >= 1.1.1):
  *   - server_slot::prompt_save(server_prompt_cache&) const
- *   - server_prompt_cache::load(...)
- *   - std::__cxx11::_List_base<server_prompt_cache_state, ...>::_M_clear()
+ *   - server_prompt_cache::load(...) / server_prompt_cache::update()
  *   - server_context_impl::load_model(common_params&)
+ *   - common_fit_params(...)
  *   - ggml_time_ms() / mtmd_free()
  */
 
@@ -26,6 +26,12 @@ struct cxx11_list_head {
     struct cxx11_list_head *next;
     struct cxx11_list_head *prev;
     size_t size;
+};
+
+struct server_prompt_cache_layout {
+    struct cxx11_list_head states;
+    size_t limit_size;
+    size_t limit_tokens;
 };
 
 static struct cxx11_list_head g_stashed_cache = {
@@ -37,13 +43,12 @@ static struct cxx11_list_head g_stashed_cache = {
 static volatile sig_atomic_t want_sleep = 0;
 static volatile sig_atomic_t slots_saved = 0;
 static int64_t sleep_step = 0;
-static int g_in_load_model = 0;
 
 static const void *g_last_slot = NULL;
 static void *g_current_cache = NULL;
 
 typedef bool (*prompt_save_fn)(const void *, void *);
-typedef void (*list_clear_fn)(void *);
+typedef void (*cache_update_fn)(void *);
 typedef size_t (*cache_n_tokens_fn)(const void *);
 typedef size_t (*tokens_common_prefix_fn)(const void *, const void *);
 
@@ -110,39 +115,49 @@ static void clear_prompt_cache_list(void *prompt_cache) {
     if (!prompt_cache) {
         return;
     }
-    static list_clear_fn real_list_clear = NULL;
-    if (!real_list_clear) {
-        real_list_clear = (list_clear_fn)dlsym(
+    struct server_prompt_cache_layout *cache = (struct server_prompt_cache_layout *)prompt_cache;
+    if (cache->states.next == &cache->states) {
+        return;
+    }
+    static cache_update_fn real_update = NULL;
+    if (!real_update) {
+        real_update = (cache_update_fn)dlsym(
             RTLD_NEXT,
-            "_ZNSt7__cxx1110_List_baseI25server_prompt_cache_stateSaIS1_EE8_M_clearEv"
+            "_ZN19server_prompt_cache6updateEv"
         );
     }
-    if (real_list_clear) {
-        real_list_clear(prompt_cache);
-        list_init_empty((struct cxx11_list_head *)prompt_cache);
+    if (real_update) {
+        size_t saved_size = cache->limit_size;
+        size_t saved_tokens = cache->limit_tokens;
+        cache->limit_size = 1;
+        cache->limit_tokens = 0;
+        real_update(prompt_cache);
+        cache->limit_size = saved_size;
+        cache->limit_tokens = saved_tokens;
         malloc_trim(0);
     }
 }
 
-void _ZNSt7__cxx1110_List_baseI25server_prompt_cache_stateSaIS1_EE8_M_clearEv(void *self) {
-    static list_clear_fn real_list_clear = NULL;
-    if (!real_list_clear) {
-        real_list_clear = (list_clear_fn)dlsym(
-            RTLD_NEXT,
-            "_ZNSt7__cxx1110_List_baseI25server_prompt_cache_stateSaIS1_EE8_M_clearEv"
-        );
-    }
-    struct cxx11_list_head *h = (struct cxx11_list_head *)self;
-    if (g_in_load_model && h && h->next != h) {
-        if (g_stashed_cache.next != &g_stashed_cache && real_list_clear) {
-            real_list_clear(&g_stashed_cache);
-            list_init_empty(&g_stashed_cache);
-        }
-        list_splice_back(&g_stashed_cache, h);
+static void clear_stashed_cache(void) {
+    if (g_stashed_cache.next == &g_stashed_cache) {
         return;
     }
-    if (real_list_clear) {
-        real_list_clear(self);
+    struct server_prompt_cache_layout temp;
+    list_init_empty(&temp.states);
+    temp.limit_size = 1;
+    temp.limit_tokens = 0;
+    list_splice_back(&temp.states, &g_stashed_cache);
+    clear_prompt_cache_list(&temp);
+}
+
+static void stash_current_cache(void) {
+    if (!g_current_cache) {
+        return;
+    }
+    struct cxx11_list_head *h = (struct cxx11_list_head *)g_current_cache;
+    if (h->next != h) {
+        clear_stashed_cache();
+        list_splice_back(&g_stashed_cache, h);
     }
 }
 
@@ -235,6 +250,7 @@ void mtmd_free(void *ctx) {
         real_mtmd_free = dlsym(RTLD_NEXT, "mtmd_free");
     }
     real_mtmd_free(ctx);
+    stash_current_cache();
     g_last_slot = NULL;
     g_current_cache = NULL;
     want_sleep = 0;
@@ -248,11 +264,10 @@ bool _ZN19server_context_impl10load_modelER13common_params(void *self, void *par
     if (!real_load_model) {
         real_load_model = dlsym(RTLD_NEXT, "_ZN19server_context_impl10load_modelER13common_params");
     }
+    stash_current_cache();
     g_last_slot = NULL;
     g_current_cache = NULL;
-    g_in_load_model = 1;
     bool ok = real_load_model(self, params);
-    g_in_load_model = 0;
 
     if (ok) {
         want_sleep = 0;
@@ -263,8 +278,8 @@ bool _ZN19server_context_impl10load_modelER13common_params(void *self, void *par
     return ok;
 }
 
-void _Z17common_fit_paramsPKcP18llama_model_paramsP20llama_context_paramsPfP32llama_model_tensor_buft_overridePmjPK22common_fit_extra_model14ggml_log_level(
-    const char *path,
+int _Z17common_fit_paramsRKSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS5_EEP18llama_model_paramsP20llama_context_paramsPfP32llama_model_tensor_buft_overridePmjPK22common_fit_extra_model14ggml_log_level(
+    const void *paths_model,
     void *mparams,
     void *cparams,
     float *tensor_split,
@@ -274,8 +289,8 @@ void _Z17common_fit_paramsPKcP18llama_model_paramsP20llama_context_paramsPfP32ll
     const void *extra_models,
     int log_level
 ) {
-    static void (*real_fit_params)(
-        const char *,
+    static int (*real_fit_params)(
+        const void *,
         void *,
         void *,
         float *,
@@ -288,24 +303,28 @@ void _Z17common_fit_paramsPKcP18llama_model_paramsP20llama_context_paramsPfP32ll
     if (!real_fit_params) {
         real_fit_params = dlsym(
             RTLD_NEXT,
-            "_Z17common_fit_paramsPKcP18llama_model_paramsP20llama_context_paramsPfP32llama_model_tensor_buft_overridePmjPK22common_fit_extra_model14ggml_log_level"
+            "_Z17common_fit_paramsRKSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS5_EEP18llama_model_paramsP20llama_context_paramsPfP32llama_model_tensor_buft_overridePmjPK22common_fit_extra_model14ggml_log_level"
         );
     }
     struct llama_tensor_buft_override_ *overrides = (struct llama_tensor_buft_override_ *)tensor_buft_overrides;
     struct llama_model_params_prefix *mp = (struct llama_model_params_prefix *)mparams;
-    struct llama_tensor_buft_override_ saved0 = { NULL, NULL };
-    struct llama_tensor_buft_override_ saved1 = { NULL, NULL };
+    struct llama_tensor_buft_override_ saved[128];
+    size_t saved_count = 0;
     if (overrides && overrides[0].pattern != NULL) {
-        saved0 = overrides[0];
-        saved1 = overrides[1];
+        while (saved_count < 127 && overrides[saved_count].pattern != NULL) {
+            saved[saved_count] = overrides[saved_count];
+            saved_count++;
+        }
+        saved[saved_count].pattern = NULL;
+        saved[saved_count].buft = NULL;
         overrides[0].pattern = NULL;
         overrides[0].buft = NULL;
     }
     if (mp) {
         mp->tensor_buft_overrides = NULL;
     }
-    real_fit_params(
-        path,
+    int status = real_fit_params(
+        paths_model,
         mparams,
         cparams,
         tensor_split,
@@ -315,26 +334,29 @@ void _Z17common_fit_paramsPKcP18llama_model_paramsP20llama_context_paramsPfP32ll
         extra_models,
         log_level
     );
-    if (mp && mp->tensor_buft_overrides == NULL && overrides && saved0.pattern != NULL) {
-        overrides[0] = saved0;
-        overrides[1] = saved1;
+    if (status != 0 && mp && mp->tensor_buft_overrides == NULL && overrides && saved_count > 0) {
+        for (size_t i = 0; i <= saved_count; i++) {
+            overrides[i] = saved[i];
+        }
         mp->tensor_buft_overrides = overrides;
     }
+    return status;
 }
 
-bool _ZN19server_prompt_cache4loadER13server_promptRK13server_tokensP13llama_contextS6_i(
+bool _ZN19server_prompt_cache4loadER13server_promptRK13server_tokensRKSt6vectorI24common_adapter_lora_infoSaIS6_EEP13llama_contextSC_i(
     void *self,
     void *prompt,
     const void *tokens,
+    const void *lora_new,
     void *ctx,
     void *ctx_dft,
     int slot_id
 ) {
-    static bool (*real_load)(void *, void *, const void *, void *, void *, int) = NULL;
+    static bool (*real_load)(void *, void *, const void *, const void *, void *, void *, int) = NULL;
     if (!real_load) {
         real_load = dlsym(
             RTLD_NEXT,
-            "_ZN19server_prompt_cache4loadER13server_promptRK13server_tokensP13llama_contextS6_i"
+            "_ZN19server_prompt_cache4loadER13server_promptRK13server_tokensRKSt6vectorI24common_adapter_lora_infoSaIS6_EEP13llama_contextSC_i"
         );
     }
     g_current_cache = self;
@@ -342,7 +364,7 @@ bool _ZN19server_prompt_cache4loadER13server_promptRK13server_tokensP13llama_con
         list_splice_back((struct cxx11_list_head *)self, &g_stashed_cache);
     }
     size_t before_tokens = get_cache_n_tokens(self);
-    bool ok = real_load(self, prompt, tokens, ctx, ctx_dft, slot_id);
+    bool ok = real_load(self, prompt, tokens, lora_new, ctx, ctx_dft, slot_id);
     size_t after_tokens = get_cache_n_tokens(self);
     size_t new_tokens = get_tokens_size(tokens);
     if (after_tokens == 0 || (after_tokens < before_tokens && new_tokens >= after_tokens)) {

@@ -113,6 +113,19 @@ class Config:
         path = Path(value).expanduser()
         return path if path.is_absolute() else paths.data / path
 
+    def llm_model_files(self) -> list[str]:
+        primary = self.string("llm.model_file")
+        match = re.fullmatch(r"(.*)-0*1-of-([0-9]{5})\.gguf", primary)
+        if not match:
+            return [primary]
+        prefix, total_text = match.groups()
+        total = int(total_text)
+        if total < 1:
+            raise ConfigError("llm.model_file split total must be >= 1")
+        return [
+            f"{prefix}-{index:05d}-of-{total:05d}.gguf" for index in range(1, total + 1)
+        ]
+
     def string(self, key: str, default: str | None = None) -> str:
         value = self.get(key, default, required=default is None)
         if not isinstance(value, str):
@@ -214,6 +227,8 @@ class Config:
             raise ConfigError("llm.n_cpu_moe must be 'auto' or a non-negative integer")
         for key in ("mmap", "flash_attention", "mmproj_offload", "reasoning_preserve"):
             self.boolean(f"llm.{key}")
+        self.boolean("llm.lazy_mode", True)
+        self.boolean("llm.mtp", False)
         for key in ("cache_type_k", "cache_type_v"):
             if self.string(f"llm.{key}") not in {
                 "f32",

@@ -101,6 +101,10 @@ def llama_command(
             str(sampling["repeat_penalty"]),
             "--load-mode",
             "mmap" if config.boolean("llm.mmap") else "none",
+            "--lazy-mode",
+            "on"
+            if config.boolean("llm.mmap") and config.boolean("llm.lazy_mode", True)
+            else "off",
             "--mmproj-offload"
             if config.boolean("llm.mmproj_offload")
             else "--no-mmproj-offload",
@@ -113,12 +117,14 @@ def llama_command(
             "-1",
         ]
     )
+    if config.boolean("llm.mtp", False):
+        command.extend(["--spec-type", "draft-mtp"])
     return command
 
 
 def check_assets(command: list[str], config: Config, paths: RuntimePaths) -> None:
     required = [
-        config.model_path(config.string("llm.model_file"), paths),
+        *(config.model_path(rel, paths) for rel in config.llm_model_files()),
         config.model_path(config.string("llm.mmproj_file"), paths),
     ]
     missing = [path for path in required if not path.is_file()]

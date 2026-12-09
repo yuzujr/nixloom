@@ -50,7 +50,7 @@ def selected_assets(
     names = list(requested)
     if not names:
         paths = {
-            config.string("llm.model_file"),
+            *config.llm_model_files(),
             config.string("llm.mmproj_file"),
         }
         if config.boolean("images.enabled", False):
