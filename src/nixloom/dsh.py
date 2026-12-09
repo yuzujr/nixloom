@@ -280,6 +280,12 @@ def managed_settings(
             }
         ],
     }
+    context_window = config.integer("llm.context", minimum=1)
+    max_tokens = config.integer("llm.max_tokens", minimum=1)
+    message_budget = max(1, context_window - max_tokens)
+    compaction_headroom = max(1024, min(16384, message_budget // 8))
+    if compaction_headroom >= message_budget:
+        compaction_headroom = max(1, message_budget // 2)
     settings = [
         {
             "id": "webserver",
@@ -296,6 +302,14 @@ def managed_settings(
                 "provider": "nixloom",
                 "model": config.string("llm.id"),
                 "reasoningEffort": "off",
+            },
+        },
+        {
+            "id": "compaction-basic",
+            "config": {
+                "auto": True,
+                "headroomTokens": compaction_headroom,
+                "maxTokens": min(max_tokens, 8192),
             },
         },
     ]
