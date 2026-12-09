@@ -8,8 +8,10 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -158,18 +160,81 @@ def _token_for(config: Config, url: str) -> str:
     return ""
 
 
-def _download(url: str, target: Path, token: str) -> None:
+def _format_duration(seconds: float) -> str:
+    seconds = int(max(seconds, 0))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+class _Progress:
+    """Single-line progress on a terminal, sparse log lines otherwise."""
+
+    def __init__(self, total: int, start: int) -> None:
+        self.total = total
+        self.start = start
+        self.done = start
+        self.began = time.monotonic()
+        self.last_draw = 0.0
+        self.tty = sys.stderr.isatty()
+        self.interval = 0.25 if self.tty else 30.0
+
+    def update(self, amount: int) -> None:
+        self.done += amount
+        now = time.monotonic()
+        if now - self.last_draw >= self.interval:
+            self.last_draw = now
+            self._draw(now)
+
+    def finish(self) -> None:
+        self._draw(time.monotonic())
+        if self.tty:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    def _draw(self, now: float) -> None:
+        elapsed = max(now - self.began, 1e-6)
+        speed = (self.done - self.start) / elapsed
+        percent = 100 * self.done / self.total if self.total else 0.0
+        remaining = (self.total - self.done) / speed if speed > 0 else 0
+        line = (
+            f"{percent:5.1f}%  {human_size(self.done)} / {human_size(self.total)}"
+            f"  {human_size(int(speed))}/s  ETA {_format_duration(remaining)}"
+        )
+        if self.tty:
+            sys.stderr.write(f"\r  {line}\033[K")
+        else:
+            sys.stderr.write(f"  {line}\n")
+        sys.stderr.flush()
+
+
+def _download(url: str, target: Path, token: str, total: int = 0) -> None:
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     offset = target.stat().st_size if target.exists() else 0
+    if total and offset >= total:
+        return
     if offset:
         headers["Range"] = f"bytes={offset}-"
     request = urllib.request.Request(url, headers=headers)
     with _OPENER.open(request, timeout=60) as response:
         append = offset > 0 and response.status == 206
-        with target.open("ab" if append else "wb") as output:
-            shutil.copyfileobj(response, output, length=8 * 1024 * 1024)
+        if not append:
+            offset = 0
+        size = total or offset + int(response.headers.get("Content-Length") or 0)
+        progress = _Progress(size, offset)
+        try:
+            with target.open("ab" if append else "wb") as output:
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    progress.update(len(chunk))
+        finally:
+            progress.finish()
 
 
 def _repository_page(url: str) -> str:
@@ -212,7 +277,7 @@ def download_models(
         try:
             for attempt in range(5):
                 try:
-                    _download(asset["url"], partial, token)
+                    _download(asset["url"], partial, token, asset["size"])
                 except urllib.error.HTTPError as err:
                     if err.code in (401, 403):
                         raise ConfigError(
@@ -232,6 +297,7 @@ def download_models(
                     continue
                 if partial.exists() and partial.stat().st_size == asset["size"]:
                     break
+            print(f"verifying  {name:<17} (SHA-256)", flush=True)
             if not verify_asset(partial, asset["size"], asset["sha256"]):
                 partial.unlink(missing_ok=True)
                 raise ConfigError(f"asset failed size/SHA-256 verification: {name}")
