@@ -158,7 +158,7 @@ def managed_plugins(
     return [
         ManagedPlugin(
             package="dsh-plugin-mobile-gateway",
-            version="0.12.0",
+            version="0.12.5",
             settings_id="mobile-gateway",
             settings={
                 "gatewayMode": "persistent",
@@ -172,7 +172,7 @@ def managed_plugins(
         ),
         ManagedPlugin(
             package="dsh-image-gen",
-            version="0.10.3",
+            version="0.12.7",
             enabled=config.boolean("images.enabled"),
             patch_id="image-gen",
             patch_settings=(
