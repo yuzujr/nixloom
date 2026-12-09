@@ -21,6 +21,33 @@ from .config import Config, ConfigError, RuntimePaths
 
 PINNED_VERSION = "0.2.2-rc.1"
 DEFAULT_VERSION = PINNED_VERSION
+_CORDIS_JS_TAG = "tag:yaml.org,2002:js"
+
+
+class _JsExpression(str):
+    """Preserve Cordis `!!js` expressions when round-tripping YAML patches."""
+
+
+class _CordisLoader(yaml.SafeLoader):
+    pass
+
+
+class _CordisDumper(yaml.SafeDumper):
+    pass
+
+
+_CordisLoader.add_constructor(
+    _CORDIS_JS_TAG,
+    lambda loader, node: _JsExpression(loader.construct_scalar(node)),
+)
+_CordisDumper.add_representer(
+    _JsExpression,
+    lambda dumper, data: dumper.represent_scalar(_CORDIS_JS_TAG, str(data)),
+)
+
+
+def _load_yaml(text: str) -> Any:
+    return yaml.load(text, Loader=_CordisLoader)
 
 
 @dataclass(frozen=True)
@@ -254,6 +281,20 @@ def install(config: Config, paths: RuntimePaths, *, dry_run: bool = False) -> No
     print(f"DSH installed: {target}")
 
 
+def _compaction_settings(config: Config) -> dict[str, Any]:
+    context_window = config.integer("llm.context", minimum=1)
+    max_tokens = config.integer("llm.max_tokens", minimum=1)
+    message_budget = max(1, context_window - max_tokens)
+    compaction_headroom = max(1024, min(16384, message_budget // 8))
+    if compaction_headroom >= message_budget:
+        compaction_headroom = max(1, message_budget // 2)
+    return {
+        "auto": True,
+        "headroomTokens": compaction_headroom,
+        "maxTokens": min(max_tokens, 8192),
+    }
+
+
 def managed_settings(
     config: Config, paths: RuntimePaths | None = None
 ) -> list[dict[str, Any]]:
@@ -267,7 +308,7 @@ def managed_settings(
         "compat": {
             "supportsDeveloperRole": False,
             "maxTokensField": "max_tokens",
-            "thinkingFormat": "qwen-chat-template",
+            "thinkingFormat": "openai",
         },
         "models": [
             {
@@ -276,16 +317,15 @@ def managed_settings(
                 "input": ["text", "image"],
                 "contextWindow": config.integer("llm.context", minimum=1),
                 "maxTokens": config.integer("llm.max_tokens", minimum=1),
-                "reasoningEfforts": {"off": None, "high": "high"},
+                "reasoningEfforts": {
+                    "off": "off",
+                    "low": "low",
+                    "high": "high",
+                    "xhigh": "xhigh",
+                },
             }
         ],
     }
-    context_window = config.integer("llm.context", minimum=1)
-    max_tokens = config.integer("llm.max_tokens", minimum=1)
-    message_budget = max(1, context_window - max_tokens)
-    compaction_headroom = max(1024, min(16384, message_budget // 8))
-    if compaction_headroom >= message_budget:
-        compaction_headroom = max(1, message_budget // 2)
     settings = [
         {
             "id": "webserver",
@@ -306,11 +346,7 @@ def managed_settings(
         },
         {
             "id": "compaction-basic",
-            "config": {
-                "auto": True,
-                "headroomTokens": compaction_headroom,
-                "maxTokens": min(max_tokens, 8192),
-            },
+            "config": _compaction_settings(config),
         },
     ]
     settings.extend(
@@ -338,7 +374,7 @@ def _image_settings(config: Config) -> dict[str, Any]:
 
 
 def sync_settings(config: Config, paths: RuntimePaths, target: Path) -> None:
-    rows = yaml.safe_load(target.read_text(encoding="utf-8")) if target.exists() else []
+    rows = _load_yaml(target.read_text(encoding="utf-8")) if target.exists() else []
     if rows is None:
         rows = []
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -368,10 +404,73 @@ def _write_yaml(target: Path, value: Any) -> None:
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            yaml.safe_dump(value, output, sort_keys=False, allow_unicode=True)
+            yaml.dump(
+                value,
+                output,
+                Dumper=_CordisDumper,
+                sort_keys=False,
+                allow_unicode=True,
+            )
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _patch_plugin_tree(
+    entries: list[Any], plugin_id: str, settings: dict[str, Any]
+) -> bool:
+    updated = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("id") == plugin_id:
+            current = entry.setdefault("config", {})
+            if isinstance(current, dict):
+                current.update(settings)
+                updated = True
+        nested = entry.get("config")
+        if isinstance(nested, list) and _patch_plugin_tree(nested, plugin_id, settings):
+            updated = True
+    return updated
+
+
+def _sync_preset_compaction(
+    rows: list[dict[str, Any]], app_dir: Path, settings: dict[str, Any]
+) -> None:
+    presets_dir = app_dir / "node_modules/@deepseek-ai/dsh-web-app/presets"
+    if not presets_dir.is_dir():
+        return
+    for patch_file in sorted(presets_dir.glob("*.patch.yml")):
+        document = _load_yaml(patch_file.read_text(encoding="utf-8"))
+        if not isinstance(document, list):
+            continue
+        for item in document:
+            inserted = item.get("insert") if isinstance(item, dict) else None
+            if not isinstance(inserted, list):
+                continue
+            for preset in inserted:
+                if (
+                    not isinstance(preset, dict)
+                    or preset.get("name") != "@deepseek-ai/dsh-agent-preset"
+                    or not isinstance(preset.get("id"), str)
+                ):
+                    continue
+                preset_id = preset["id"]
+                existing = next(
+                    (row for row in rows if row.get("id") == preset_id), None
+                )
+                target_row = existing if existing is not None else preset
+                preset_config = target_row.get("config")
+                plugins = (
+                    preset_config.get("plugins")
+                    if isinstance(preset_config, dict)
+                    else None
+                )
+                updated = isinstance(plugins, list) and _patch_plugin_tree(
+                    plugins, "compaction-basic", settings
+                )
+                if updated and existing is None:
+                    rows.append(target_row)
 
 
 def _sync_profile_bundle(
@@ -456,7 +555,10 @@ def prepare(config: Config, paths: RuntimePaths) -> None:
     _write_json(manifest_path, manifest)
     patch = profile / "cordis.patch.yml"
     sync_settings(config, paths, patch)
-    rows = yaml.safe_load(patch.read_text(encoding="utf-8"))
+    rows = _load_yaml(patch.read_text(encoding="utf-8"))
+    _sync_preset_compaction(
+        rows, app_directory(config, paths), _compaction_settings(config)
+    )
     managed_ids = {"nixloom-tavily", "nixloom-workspace"}
     rows = [row for row in rows if row.get("id") not in managed_ids]
     rows.append(
@@ -499,6 +601,7 @@ def _profile_fingerprint(config: Config, paths: RuntimePaths) -> str:
             (plugin.package, plugin.version, plugin.enabled)
             for plugin in managed_plugins(config, paths)
         ],
+        "preset_compaction": True,
         "plugins": str(Path(__file__).parent),
     }
     return hashlib.sha256(json.dumps(managed, sort_keys=True).encode()).hexdigest()
