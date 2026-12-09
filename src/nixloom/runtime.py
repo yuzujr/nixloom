@@ -83,8 +83,6 @@ def llama_command(
             "-1",
             "--reasoning-format",
             "deepseek",
-            "--chat-template-kwargs",
-            '{"enable_thinking":false}',
             "--temp",
             str(sampling["temperature"]),
             "--top-k",

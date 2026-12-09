@@ -169,14 +169,74 @@ async def websocket(
     return downstream
 
 
+EFFORT_ALIASES = {
+    "none": "off",
+    "minimal": "low",
+    "medium": "low",
+    "max": "xhigh",
+}
+
+
+def _normalize_chat_thinking(body: bytes) -> bytes:
+    """Normalize thinking params so both enable_thinking and reasoning_effort clients work."""
+    if not body:
+        return body
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+
+    changed = False
+    raw_kwargs = payload.get("chat_template_kwargs")
+    kwargs = dict(raw_kwargs) if isinstance(raw_kwargs, dict) else None
+
+    for container in (payload, kwargs):
+        if container is None:
+            continue
+        effort = container.get("reasoning_effort")
+        if isinstance(effort, str) and effort.lower() in EFFORT_ALIASES:
+            container["reasoning_effort"] = EFFORT_ALIASES[effort.lower()]
+            changed = True
+
+    has_effort = payload.get("reasoning_effort") is not None or (
+        kwargs is not None and kwargs.get("reasoning_effort") is not None
+    )
+    has_enable = payload.get("enable_thinking") is not None or (
+        kwargs is not None and kwargs.get("enable_thinking") is not None
+    )
+
+    if has_effort and has_enable:
+        # Avoid Qwen 4 Jinja template conflict when a client sends both fields.
+        if payload.pop("enable_thinking", None) is not None:
+            changed = True
+        if kwargs is not None and kwargs.pop("enable_thinking", None) is not None:
+            changed = True
+    elif not has_effort and not has_enable:
+        payload["reasoning_effort"] = "off"
+        changed = True
+
+    if not changed:
+        return body
+    if kwargs is not None:
+        payload["chat_template_kwargs"] = kwargs
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
 async def relay(
-    request: web.Request, session: ClientSession, base: str
+    request: web.Request,
+    session: ClientSession,
+    base: str,
+    *,
+    body: bytes | None = None,
 ) -> web.StreamResponse:
     url = base + request.rel_url.raw_path_qs
     if request.headers.get("Upgrade", "").lower() == "websocket":
         return await websocket(request, session, url)
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
-    body = await request.read()
+    if body is None:
+        body = await request.read()
     async with session.request(
         request.method, url, data=body or None, headers=headers, allow_redirects=False
     ) as upstream:
@@ -249,7 +309,13 @@ def applications(
         if gpu and enabled:
             await scheduler.begin_chat()
         try:
-            return await relay(request, session, scheduler.chat)
+            body: bytes | None = None
+            if request.method == "POST" and request.path in {
+                "/v1/chat/completions",
+                "/chat/completions",
+            }:
+                body = _normalize_chat_thinking(await request.read())
+            return await relay(request, session, scheduler.chat, body=body)
         finally:
             if gpu and enabled:
                 scheduler.lock.release()
