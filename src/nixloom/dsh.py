@@ -552,6 +552,9 @@ def _sync_profile_bundle(
         link.parent.mkdir(exist_ok=True, mode=0o700)
         if link.is_symlink():
             link.unlink()
+        elif link.is_dir():
+            _make_writable(link)
+            shutil.rmtree(link)
         elif link.exists():
             raise ConfigError(f"DSH plugin path is not a NixLoom link: {link}")
         link.symlink_to(source, target_is_directory=True)

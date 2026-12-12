@@ -272,7 +272,34 @@ window.__ModuleLoader__.load({
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "session-delete: dictionaries");
 
 			const unmount = await ctx.remote.$mount(TYPERT_REMOTE);
-			const ui = ctx.inject(["remote.sessionDelete"], () => {});
+			const ui = ctx.inject(["remote.sessionDelete"], (inner) => {
+				const t = inner.locale.bind(NS);
+				inner.effect(() => inner.contextMenus.register({
+					id: "session.delete",
+					target: "session",
+					order: 700,
+					observe: () => [inner.locale],
+					resolve: (target) => [{
+						id: "delete",
+						label: t("menu.deleteSession"),
+						icon: { key: "workspace.delete" },
+						separatorBefore: true,
+						danger: true,
+						run: () => confirmStore.open(target.sessionId, target.displayTitle ?? ""),
+					}],
+				}), "session-delete: menu");
+
+				inner.slots.inject("shell.overlay", function* () {
+					yield inner.slots.register({
+						name: "shell.overlay",
+						id: "session-delete.confirm",
+						locale: NS,
+						inject: () => ({
+							deleteSession: (sessionId) => inner.remote.sessionDelete.deleteSession(sessionId),
+						}),
+					}, DeleteSessionConfirmDialog);
+				});
+			});
 			try {
 				await ui;
 			} catch (error) {
@@ -280,33 +307,6 @@ window.__ModuleLoader__.load({
 				await unmount();
 				throw error;
 			}
-
-			const t = ctx.locale.bind(NS);
-			ctx.effect(() => ctx.contextMenus.register({
-				id: "session.delete",
-				target: "session",
-				order: 700,
-				observe: () => [ctx.locale],
-				resolve: (target) => [{
-					id: "delete",
-					label: t("menu.deleteSession"),
-					icon: { key: "workspace.delete" },
-					separatorBefore: true,
-					danger: true,
-					run: () => confirmStore.open(target.sessionId, target.displayTitle ?? ""),
-				}],
-			}), "session-delete: menu");
-
-			ctx.slots.inject("shell.overlay", function* () {
-				yield ctx.slots.register({
-					name: "shell.overlay",
-					id: "session-delete.confirm",
-					locale: NS,
-					inject: () => ({
-						deleteSession: (sessionId) => ctx.remote.sessionDelete.deleteSession(sessionId),
-					}),
-				}, DeleteSessionConfirmDialog);
-			});
 
 			return async () => {
 				await ui.dispose();
