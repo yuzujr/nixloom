@@ -283,6 +283,7 @@ window.__ModuleLoader__.load({
 						id: "delete",
 						label: t("menu.deleteSession"),
 						icon: { key: "workspace.delete" },
+						afterContent: true,
 						danger: true,
 						run: () => confirmStore.open(target.sessionId, target.displayTitle ?? ""),
 					}],
