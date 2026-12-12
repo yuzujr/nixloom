@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session delete",
+    "description": "Adds a Delete action to conversation sessions that permanently removes the session and its on-disk logs."
+  }
+}

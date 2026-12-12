@@ -19,4 +19,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-nixloom = ["*.c", "*.cjs", "*.mjs", "dsh-patches/*", "comfy_nodes/*.py"]
+nixloom = ["*.c", "*.cjs", "*.mjs", "dsh-patches/*", "comfy_nodes/*.py", "dsh-plugins/*", "dsh-plugins/*/*", "dsh-plugins/*/*/*"]

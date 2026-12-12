@@ -60,6 +60,7 @@ class ManagedPlugin:
     patch_id: str | None = None
     patch_settings: dict[str, Any] | None = None
     remove_patch_keys: tuple[str, ...] = ()
+    source_dir: str | None = None
 
 
 def app_directory(config: Config, paths: RuntimePaths) -> Path:
@@ -152,6 +153,48 @@ def _installed_package_version(target: Path, package: str) -> str | None:
         return None
 
 
+def _make_writable(path: Path) -> None:
+    for root, dirs, files in os.walk(path):
+        root_path = Path(root)
+        root_path.chmod(root_path.stat().st_mode | 0o700)
+        for name in dirs:
+            entry = root_path / name
+            if not entry.is_symlink():
+                entry.chmod(entry.stat().st_mode | 0o700)
+        for name in files:
+            entry = root_path / name
+            if not entry.is_symlink():
+                entry.chmod(entry.stat().st_mode | 0o600)
+
+
+def _sync_local_plugin(target: Path, plugin: ManagedPlugin) -> None:
+    """Copy a vendored plugin into the app directory.
+
+    Vendored plugins are not published to npm; they ship inside the NixLoom
+    package and must live under the app directory's node_modules so their bare
+    `@deepseek-ai/*` imports resolve against the DSH installation. The copy is
+    refreshed whenever the recorded version changes.
+    """
+    source = Path(__file__).parent / plugin.source_dir
+    if not source.is_dir():
+        raise ConfigError(
+            f"vendored DSH plugin {plugin.package} is missing from the NixLoom install: {source}"
+        )
+    destination = target / "node_modules" / plugin.package
+    if (
+        _installed_package_version(target, plugin.package) == plugin.version
+        and destination.is_dir()
+    ):
+        return
+    if destination.is_symlink():
+        destination.unlink()
+    elif destination.exists():
+        _make_writable(destination)
+        shutil.rmtree(destination)
+    shutil.copytree(source, destination)
+    _make_writable(destination)
+
+
 def _allow_install_scripts(target: Path) -> None:
     allowed = (
         "@deepseek-ai/dsh-subprocess-local",
@@ -211,6 +254,11 @@ def managed_plugins(
                 "openaiCompatSizes",
             ),
         ),
+        ManagedPlugin(
+            package="dsh-session-delete",
+            version="0.1.0",
+            source_dir="dsh-plugins/session-delete",
+        ),
     ]
 
 
@@ -219,10 +267,18 @@ def install(config: Config, paths: RuntimePaths, *, dry_run: bool = False) -> No
     dsh_package = f"@deepseek-ai/dsh@{PINNED_VERSION}"
     plugins = managed_plugins(config, paths)
     packages = [dsh_package] + [
-        f"{plugin.package}@{plugin.version}" for plugin in plugins if plugin.enabled
+        f"{plugin.package}@{plugin.version}"
+        for plugin in plugins
+        if plugin.enabled and plugin.source_dir is None
     ]
     if dry_run:
         print(f"npm install {' '.join(packages)} -> {target}")
+        for plugin in plugins:
+            if plugin.enabled and plugin.source_dir is not None:
+                print(
+                    f"copy vendored plugin {plugin.package} -> "
+                    f"{target / 'node_modules' / plugin.package}"
+                )
         print(f"DSH_HOME={paths.state / '.dsh'}")
         return
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -275,6 +331,9 @@ def install(config: Config, paths: RuntimePaths, *, dry_run: bool = False) -> No
                     check=True,
                     env=environment(config, paths),
                 )
+        for plugin in plugins:
+            if plugin.enabled and plugin.source_dir is not None:
+                _sync_local_plugin(target, plugin)
         require_installed(config, paths)
         dsh_compat.install(target)
         prepare(config, paths)
