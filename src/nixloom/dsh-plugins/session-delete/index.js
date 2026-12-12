@@ -89,13 +89,47 @@ export class SessionDeleteController extends TypertRemoteService {
 			throw new RemoteError("session-delete/not-found", `session-delete: session '${sessionId}' is unknown`);
 		}
 		await registry.stopSessionActivity(sessionId);
+		const hadLiveSession = this.disposeLiveSession(sessionId);
 		if (registry.archivedSessionIds.includes(sessionId)) await registry.unarchiveSession(sessionId);
 		if (registry.pinnedSessionIds.includes(sessionId)) await registry.unpinSession(sessionId);
 		for (const workspace of registry.list()) {
 			if (workspace.sessionIds.includes(sessionId)) await workspace.detachSession(sessionId);
 		}
 		const removedFromDisk = await this.removeArtifacts(sessionId);
+		if (!hadLiveSession) {
+			this.ctx.emit("api-session/removed", sessionId);
+		}
 		return { deleted: true, sessionId, removedFromDisk };
+	}
+
+	/**
+	 * Detach a live in-memory session (and its agent if present) before disk
+	 * removal so persistence writers and projection caches flush and close
+	 * cleanly instead of recreating deleted files.
+	 * @param sessionId - the session to detach from live registries.
+	 * @returns whether a live session was detached (which already emits `api-session/removed`).
+	 */
+	disposeLiveSession(sessionId) {
+		const agents = this.ctx.get("agents");
+		const agentEntry = agents?.store?.get?.(sessionId);
+		if (typeof agentEntry?.detach === "function") {
+			try {
+				agentEntry.detach();
+			} catch {
+				/* best-effort agent detach */
+			}
+		}
+		const sessions = this.ctx.get("sessions");
+		const sessionEntry = sessions?.store?.get?.(sessionId);
+		if (typeof sessionEntry?.detach === "function") {
+			try {
+				sessionEntry.detach();
+				return true;
+			} catch {
+				/* fall through to explicit api-session/removed emit */
+			}
+		}
+		return false;
 	}
 
 	/**
